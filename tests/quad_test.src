@@ -1,0 +1,80 @@
+// machin-quadcopter test suite — run with:
+// machin test src/quad.src ml/vendor/tinybrain.src ml/vendor/evolve.src tests/quad_test.src
+
+func test_atan2() {
+	assert(qabs(qatan2(1.0, 1.0) - pi() / 4.0) < 0.01, "atan2(1,1)=pi/4")
+	assert(qabs(qatan2(1.0, 0.0) - pi() / 2.0) < 0.01, "atan2(1,0)=pi/2")
+	assert(qabs(qatan2(0.0 - 1.0, 0.0 - 1.0) + 3.0 * pi() / 4.0) < 0.01, "atan2(-1,-1)=-3pi/4")
+	assert(qabs(qatan2(0.0, 1.0)) < 0.01, "atan2(0,1)=0")
+}
+
+func test_physics() {
+	// hover balance: at th=0, two rotors each at g/(2*tmax) hold altitude
+	hov := q_g() / (2.0 * q_tmax())
+	s := Quad{x: 0.0, y: 4.0, vx: 0.0, vy: 0.0, th: 0.0, om: 0.0, wp: 0, hit: 0, tick: 0, alive: 1}
+	t := 0
+	while t < 200 {
+		s = q_step(s, hov, hov)
+		t = t + 1
+	}
+	assert(qabs(s.y - 4.0) < 0.15, "balanced rotors hover (drift " + str(s.y - 4.0) + ")")
+	assert(qabs(s.th) < 0.001, "equal rotors keep it level")
+
+	// differential thrust tilts the body
+	d := Quad{x: 0.0, y: 4.0, vx: 0.0, vy: 0.0, th: 0.0, om: 0.0, wp: 0, hit: 0, tick: 0, alive: 1}
+	d = q_step(d, 0.2, 0.8)
+	assert(d.om > 0.0, "right rotor stronger => positive torque")
+
+	// gravity pulls a passive body down and out of the arena floor
+	f := Quad{x: 0.0, y: 4.0, vx: 0.0, vy: 0.0, th: 0.0, om: 0.0, wp: 0, hit: 0, tick: 0, alive: 1}
+	t = 0
+	while t < 200 && f.alive == 1 {
+		f = q_step(f, 0.0, 0.0)
+		t = t + 1
+	}
+	assert(f.alive == 0, "no thrust => falls and crashes")
+}
+
+func test_pid_flies() {
+	// the cascaded PID must fly the course without crashing and clear >=6 gates
+	total := 0
+	crashes := 0
+	i := 0
+	while i < 5 {
+		ep := q_episode_pid(100 + i * 37)
+		total = total + ep.hit
+		if ep.alive == 0 { crashes = crashes + 1 }
+		i = i + 1
+	}
+	assert(crashes == 0, "PID never crashes over 5 courses")
+	assert(total >= 30, "PID clears >=6 gates/course avg (total " + str(total) + "/5)")
+}
+
+// capability gate: the committed champion flies the course near PID quality
+func test_champion_vs_pid() {
+	n := net_load("ml/models/quad.json")
+	assert(n.tinybrain == 1 && n.topology[0] == 7, "artifact loads (7-input controller)")
+	nHit := 0
+	pHit := 0
+	nAlive := 0
+	i := 0
+	while i < 20 {
+		en := q_episode_net(n, 7000 + i * 13)
+		ep := q_episode_pid(7000 + i * 13)
+		nHit = nHit + en.hit
+		pHit = pHit + ep.hit
+		if en.alive == 1 { nAlive = nAlive + 1 }
+		i = i + 1
+	}
+	assert(pHit >= 140, "PID clears the course on all 20 held-out seeds (sanity, " + str(pHit) + ")")
+	assert(nHit >= pHit * 7 / 10, "NEURO clears >=70% of PID's waypoints (" + str(nHit) + " vs " + str(pHit) + ")")
+	assert(nAlive >= 18, "NEURO survives >=18/20 held-out courses (" + str(nAlive) + ")")
+}
+
+func main() {
+	test_atan2()
+	test_physics()
+	test_pid_flies()
+	test_champion_vs_pid()
+	test_summary()
+}

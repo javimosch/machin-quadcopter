@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>machin-quadcopter — NEURO vs PID gate course</title>
+<style>
+  body { margin: 0; background: #10121a; color: #eaeaea; font: 15px/1.5 system-ui, sans-serif;
+         display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 12px; }
+  h1 { font-size: 20px; margin: 0; }
+  p { max-width: 780px; margin: 0; color: #b9bec7; text-align: center; }
+  a { color: #7dc4ff; }
+  canvas { max-width: 100%; height: auto; border-radius: 8px; background: #10121a; }
+  #status { color: #8b93a1; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>machin-quadcopter — NEURO vs PID</h1>
+<p>A 2D quadcopter flying a <b>gate course</b>: to move sideways it must tilt, but tilting steals lift — so
+position and attitude fight each other. Left (green) is a <a href="https://github.com/javimosch/tinybrain">tinybrain</a>
+net evolved end-to-end; right (blue) is the textbook <b>cascaded PID</b> (position loop → desired tilt →
+attitude loop). Same physics, same course. Both controllers run in
+<a href="https://github.com/javimosch/machin">machin</a>, compiled to WebAssembly; JS only draws.</p>
+<canvas id="cv" width="1120" height="640"></canvas>
+<div id="status">loading…</div>
+<script type="module">
+const status = (m) => document.getElementById('status').textContent = m;
+const cv = document.getElementById('cv'), cx = cv.getContext('2d');
+const COL = ['#5adc82', '#5aa0eb'], LAB = ['NEURO', 'PID'], CXP = [285, 835];
+const groundY = 560, scale = 42;
+try {
+  const stub = new Proxy({}, { get: () => () => 0 });
+  const [wasmResp, artifact] = await Promise.all([
+    fetch('quad.wasm'), (await fetch('quad.json')).text()
+  ]);
+  const { instance } = await WebAssembly.instantiate(await wasmResp.arrayBuffer(),
+    { wasi_snapshot_preview1: stub, env: stub });
+  const ex = instance.exports;
+  ex._initialize?.();
+  const bytes = new TextEncoder().encode(artifact);
+  const p = ex.buf(BigInt(bytes.length));
+  new Uint8Array(ex.memory.buffer).set(bytes, Number(p));
+  if (ex.boot(p) !== 1n) throw new Error('artifact rejected');
+  const XLIM = ex.w_xlim();
+  const SX = (cxp, wx) => cxp + wx * scale;
+  const SY = (wy) => groundY - wy * scale;
+
+  function side(i) {
+    const cxp = CXP[i], col = COL[i];
+    // floor
+    cx.strokeStyle = '#3c4050'; cx.lineWidth = 3;
+    cx.beginPath(); cx.moveTo(SX(cxp, -XLIM), SY(0.3)); cx.lineTo(SX(cxp, XLIM), SY(0.3)); cx.stroke();
+    // gates
+    const curWp = Number(ex.q_wp(BigInt(i))) % 4;
+    for (let g = 0; g < 4; g++) {
+      cx.strokeStyle = (g === curWp) ? col : '#50566a'; cx.lineWidth = 2;
+      cx.beginPath(); cx.arc(SX(cxp, ex.wp_x(BigInt(g))), SY(ex.wp_y(BigInt(g))), 20, 0, 7); cx.stroke();
+    }
+    // drone
+    const x = ex.q_x(BigInt(i)), y = ex.q_y(BigInt(i)), th = ex.q_th(BigInt(i));
+    const dx = SX(cxp, x), dy = SY(y);
+    const c = ex.w_cos(th), s = Math.sin(th);
+    const ux = c * 27, uy = -s * 27;
+    cx.strokeStyle = col; cx.lineWidth = 8; cx.lineCap = 'round';
+    cx.beginPath(); cx.moveTo(dx - ux, dy - uy); cx.lineTo(dx + ux, dy + uy); cx.stroke();
+    cx.fillStyle = '#ebebf0';
+    cx.beginPath(); cx.arc(dx - ux, dy - uy, 6, 0, 7); cx.fill();
+    cx.beginPath(); cx.arc(dx + ux, dy + uy, 6, 0, 7); cx.fill();
+    // labels
+    cx.fillStyle = col; cx.font = '24px system-ui'; cx.fillText(LAB[i], cxp - (i?18:44), 34);
+    cx.fillStyle = '#e2e2e8'; cx.font = '17px system-ui';
+    cx.fillText(`gates ${ex.gates(BigInt(i))}   crashes ${ex.crashes(BigInt(i))}`, cxp - 96, 62);
+  }
+  function draw() {
+    cx.fillStyle = '#10121a'; cx.fillRect(0, 0, 1120, 640);
+    cx.fillStyle = '#282c38'; cx.fillRect(559, 0, 2, 640);
+    side(0); side(1);
+    cx.fillStyle = '#969ba5'; cx.font = '15px system-ui';
+    cx.fillText('tilt to translate — but tilting costs lift. same physics, same gate course.', 235, 620);
+  }
+  let last = performance.now(), acc = 0;
+  function frame(now) {
+    acc = Math.min(acc + (now - last), 200); last = now;
+    while (acc >= 1000/60) { ex.tick(); acc -= 1000/60; }
+    draw(); requestAnimationFrame(frame);
+  }
+  status('both flying the course — physics + PID in wasm, drawing in JS');
+  requestAnimationFrame(frame);
+} catch (e) { status('failed: ' + e.message); console.error(e); }
+</script>
+</body>
+</html>

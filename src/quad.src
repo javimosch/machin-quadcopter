@@ -1,0 +1,227 @@
+// machin-quadcopter — src/quad.src
+// A 2D quadcopter (bicopter): a rigid body with two rotors. Each rotor pushes
+// along the body-up axis; their SUM lifts, their DIFFERENCE torques (tilts) the
+// body. Underactuated + coupled: to move sideways you must first tilt, which
+// costs altitude — so position and attitude fight each other.
+//
+// The task: fly a fixed waypoint course (a rectangle of gates), hovering close
+// to each in turn. Two controllers race on identical courses:
+//   - a tinybrain net evolved end-to-end (7 sensors -> 2 rotor commands)
+//   - a textbook CASCADED PID (outer position loop -> desired tilt -> inner
+//     attitude loop -> differential thrust), the standard drone controller.
+// All physics + the PID are pure MFL; deterministic.
+
+// ---- state -----------------------------------------------------------------
+// x,y   position (m), y up.  vx,vy velocity.  th tilt (0 = level, +lean -x).
+// om    angular velocity.  wp current waypoint index.  hit waypoints reached.
+// alive 1 flying / 0 crashed (out of bounds).
+type Quad struct {
+	x    float
+	y    float
+	vx   float
+	vy   float
+	th   float
+	om   float
+	wp   int
+	hit  int
+	tick int
+	alive int
+}
+
+func q_g()    (v) { v = 9.8 }    // gravity
+func q_tmax() (v) { v = 8.4 }    // max accel from ONE rotor at full throttle
+func q_tdiff()(v) { v = 26.0 }   // angular accel per unit rotor difference
+func q_dt()   (v) { v = 0.02 }
+func q_drag() (v) { v = 0.35 }   // linear velocity drag
+func q_adrag()(v) { v = 2.4 }    // angular damping
+func q_xlim() (v) { v = 6.2 }    // arena half-width
+func q_ytop() (v) { v = 8.5 }    // ceiling
+func q_reach()(v) { v = 0.55 }   // waypoint capture radius
+func q_maxT() (v) { v = 1400 }   // ticks per episode
+
+func qabs(a) (v) { v = a  if a < 0.0 { v = 0.0 - a } }
+func qcos(a) (v) { v = sin(a + pi() / 2.0) }
+func qclamp(v, lo, hi) (r) {
+	r = v
+	if r < lo { r = lo }
+	if r > hi { r = hi }
+}
+func qatan2(y, x) (a) {
+	// principal-branch atan2 built from sin/cos-free atan series is overkill;
+	// use the identity atan2 via the library-free rational approx good to ~1e-3.
+	if x > 0.0 {
+		a = qatan(y / x)
+	} else {
+		if x < 0.0 {
+			if y >= 0.0 {
+				a = qatan(y / x) + pi()
+			} else {
+				a = qatan(y / x) - pi()
+			}
+		} else {
+			a = pi() / 2.0
+			if y < 0.0 { a = 0.0 - pi() / 2.0 }
+		}
+	}
+}
+// atan on all reals via range reduction: atan(z) = pi/2 - atan(1/z) for |z|>1
+func qatan(z) (a) {
+	neg := false
+	zz := z
+	if zz < 0.0 { neg = true  zz = 0.0 - zz }
+	inv := false
+	if zz > 1.0 { inv = true  zz = 1.0 / zz }
+	// minimax-ish poly for atan on [0,1]
+	z2 := zz * zz
+	a = zz * (0.9998660 + z2 * (0.0 - 0.3302995 + z2 * (0.1801410 + z2 * (0.0 - 0.0851330 + z2 * 0.0208351))))
+	if inv { a = pi() / 2.0 - a }
+	if neg { a = 0.0 - a }
+}
+
+// ---- the course: a rectangle of 4 gates, flown as a loop --------------------
+func q_wpx(i) (v) {
+	k := i % 4
+	v = 3.2
+	if k == 1 { v = 0.0 - 3.2 }
+	if k == 2 { v = 0.0 - 3.2 }
+	if k == 3 { v = 3.2 }
+}
+func q_wpy(i) (v) {
+	k := i % 4
+	v = 5.4
+	if k == 1 { v = 5.4 }
+	if k == 2 { v = 2.4 }
+	if k == 3 { v = 2.4 }
+}
+
+func q_spawn(seed) (s) {
+	// slight randomized start near center so controllers can't memorize a path
+	r := float((seed * 2654435761) % 1000) / 1000.0 - 0.5
+	r2 := float((seed * 40503) % 1000) / 1000.0 - 0.5
+	s = Quad{x: r * 1.2, y: 4.0 + r2 * 0.8, vx: 0.0, vy: 0.0, th: r * 0.2, om: 0.0, wp: 0, hit: 0, tick: 0, alive: 1}
+}
+
+// ---- dynamics: one step given two rotor throttles in [0,1] ------------------
+func q_step(s, tl, rl) (o) {
+	o = s
+	if o.alive != 1 { return }
+	l := qclamp(tl, 0.0, 1.0)
+	r := qclamp(rl, 0.0, 1.0)
+	thrust := (l + r) * q_tmax()          // total lift accel along body-up
+	torque := (r - l) * q_tdiff()         // + => tilt toward +th
+	// body-up axis = (-sin th, cos th)
+	ax := 0.0 - sin(o.th) * thrust - q_drag() * o.vx
+	ay := qcos(o.th) * thrust - q_g() - q_drag() * o.vy
+	dt := q_dt()
+	o.vx = o.vx + ax * dt
+	o.vy = o.vy + ay * dt
+	o.x = o.x + o.vx * dt
+	o.y = o.y + o.vy * dt
+	o.om = o.om + (torque - q_adrag() * o.om) * dt
+	o.th = o.th + o.om * dt
+	o.tick = o.tick + 1
+	// crash on leaving the arena
+	if o.x < 0.0 - q_xlim() || o.x > q_xlim() || o.y < 0.3 || o.y > q_ytop() {
+		o.alive = 0
+		return
+	}
+	// waypoint capture
+	dx := o.x - q_wpx(o.wp)
+	dy := o.y - q_wpy(o.wp)
+	if sqrt(dx * dx + dy * dy) < q_reach() {
+		o.hit = o.hit + 1
+		o.wp = o.wp + 1
+	}
+}
+
+// ---- the cascaded PID baseline ---------------------------------------------
+// outer loop: position error -> desired horizontal accel -> desired tilt +
+// desired total thrust; inner loop: attitude error -> differential thrust.
+func q_pid(s) (tl, rl) {
+	tx := q_wpx(s.wp)
+	ty := q_wpy(s.wp)
+	// desired accel (PD on position)
+	axd := 1.7 * (tx - s.x) - 2.4 * s.vx
+	ayd := 2.4 * (ty - s.y) - 2.9 * s.vy
+	// thrust vector must cancel gravity + supply desired accel
+	fx := axd
+	fy := ayd + q_g()
+	if fy < 0.5 { fy = 0.5 }
+	tmag := sqrt(fx * fx + fy * fy) / q_tmax()   // total (both rotors), [0,2]
+	thdes := qatan2(0.0 - fx, fy)                // tilt so body-up aligns (fx,fy)
+	thdes = qclamp(thdes, 0.0 - 0.6, 0.6)
+	// attitude PD -> differential
+	diff := 5.5 * (thdes - s.th) - 1.1 * s.om
+	half := tmag / 2.0
+	tl = qclamp(half - diff, 0.0, 1.0)
+	rl = qclamp(half + diff, 0.0, 1.0)
+}
+
+// ---- neuro I/O --------------------------------------------------------------
+// inputs: error to current waypoint (dx,dy), velocity, tilt (sin,cos), om
+func q_inputs(s) (v) {
+	dx := (q_wpx(s.wp) - s.x) / 4.0
+	dy := (q_wpy(s.wp) - s.y) / 4.0
+	v = []float{dx, dy, s.vx / 4.0, s.vy / 4.0, sin(s.th), qcos(s.th), s.om / 6.0}
+}
+
+// ---- episodes ---------------------------------------------------------------
+type QuadEp struct {
+	hit    int
+	prog   float   // continuous progress (fractional waypoints)
+	alive  int
+	ticks  int
+}
+
+func q_progress(s) (p) {
+	// waypoints fully captured + fractional closeness to the current one
+	dx := s.x - q_wpx(s.wp)
+	dy := s.y - q_wpy(s.wp)
+	d := sqrt(dx * dx + dy * dy)
+	frac := 1.0 - d / 9.0
+	if frac < 0.0 { frac = 0.0 }
+	p = float(s.hit) + frac * 0.6
+}
+
+func q_episode_net(net, seed) (ep) {
+	s := q_spawn(seed)
+	best := 0.0
+	while s.alive == 1 && s.tick < q_maxT() {
+		out := net_forward(net, q_inputs(s))
+		s = q_step(s, (out[0] + 1.0) / 2.0, (out[1] + 1.0) / 2.0)
+		p := q_progress(s)
+		if p > best { best = p }
+	}
+	ep = QuadEp{hit: s.hit, prog: best, alive: s.alive, ticks: s.tick}
+}
+
+func q_episode_pid(seed) (ep) {
+	s := q_spawn(seed)
+	best := 0.0
+	while s.alive == 1 && s.tick < q_maxT() {
+		tl, rl := q_pid(s)
+		s = q_step(s, tl, rl)
+		p := q_progress(s)
+		if p > best { best = p }
+	}
+	ep = QuadEp{hit: s.hit, prog: best, alive: s.alive, ticks: s.tick}
+}
+
+// ---- fitness (worst of 3 seeds — must generalize) ---------------------------
+func q_score(ep) (f) {
+	// dense: reward captured waypoints heavily, progress toward the next,
+	// and staying alive (no crash).
+	f = float(ep.hit) * 10.0 + ep.prog * 3.0
+	if ep.alive == 1 { f = f + 2.0 }
+}
+
+func q_fitness(net) (f) {
+	f = 1000000000.0
+	i := 0
+	while i < 3 {
+		ep := q_episode_net(net, 100 + i * 37)
+		sc := q_score(ep)
+		if sc < f { f = sc }
+		i = i + 1
+	}
+}

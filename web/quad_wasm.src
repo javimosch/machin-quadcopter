@@ -1,0 +1,80 @@
+// machin-quadcopter — web/quad_wasm.src
+// Browser build: the SAME src/quad.src physics + the cascaded PID, compiled
+// MFL -> C -> wasm. Runs both controllers (NEURO net + PID) on the same gate
+// course and exposes per-side state for a canvas host. No physics/inference/PID
+// in JS.
+
+var g_net = Net{}
+var g_ns = Quad{}
+var g_ps = Quad{}
+var g_nGates = 0
+var g_pGates = 0
+var g_nCrash = 0
+var g_pCrash = 0
+var g_nSeed = 1
+var g_pSeed = 1
+var g_booted = 0
+
+export func buf(n) (p) {
+	p = alloc(n + 1)
+}
+
+export func boot(p) (ok) {
+	src := ptr_str(p)
+	free(p)
+	g_net = parse(src, Net{})
+	ok = 0
+	if g_net.tinybrain != 1 {
+		return
+	}
+	g_ns = q_spawn(1)
+	g_ps = q_spawn(1)
+	g_nGates = 0
+	g_pGates = 0
+	g_nCrash = 0
+	g_pCrash = 0
+	g_nSeed = 1
+	g_pSeed = 1
+	g_booted = 1
+	ok = 1
+}
+
+export func tick() {
+	if g_booted == 0 {
+		return
+	}
+	// NEURO
+	out := net_forward(g_net, q_inputs(g_ns))
+	before := g_ns.hit
+	g_ns = q_step(g_ns, (out[0] + 1.0) / 2.0, (out[1] + 1.0) / 2.0)
+	g_nGates = g_nGates + (g_ns.hit - before)
+	if g_ns.alive == 0 || g_ns.tick >= q_maxT() {
+		if g_ns.alive == 0 { g_nCrash = g_nCrash + 1 }
+		g_nSeed = g_nSeed + 1
+		g_ns = q_spawn(g_nSeed)
+	}
+	// PID
+	tl, rl := q_pid(g_ps)
+	pbefore := g_ps.hit
+	g_ps = q_step(g_ps, tl, rl)
+	g_pGates = g_pGates + (g_ps.hit - pbefore)
+	if g_ps.alive == 0 || g_ps.tick >= q_maxT() {
+		if g_ps.alive == 0 { g_pCrash = g_pCrash + 1 }
+		g_pSeed = g_pSeed + 1
+		g_ps = q_spawn(g_pSeed)
+	}
+}
+
+// side 0 = NEURO, side 1 = PID
+func pick(side) (s) { s = g_ns  if side == 1 { s = g_ps } }
+
+export func q_x(side)  (v) { s := pick(side)  v = s.x }
+export func q_y(side)  (v) { s := pick(side)  v = s.y }
+export func q_th(side) (v) { s := pick(side)  v = s.th }
+export func q_wp(side) (v) { s := pick(side)  v = s.wp }
+export func gates(side) (v) { v = g_nGates  if side == 1 { v = g_pGates } }
+export func crashes(side) (v) { v = g_nCrash  if side == 1 { v = g_pCrash } }
+export func wp_x(i) (v) { v = q_wpx(i) }
+export func wp_y(i) (v) { v = q_wpy(i) }
+export func w_xlim() (v) { v = q_xlim() }
+export func w_cos(a) (v) { v = qcos(a) }

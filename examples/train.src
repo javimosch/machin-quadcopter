@@ -1,0 +1,38 @@
+// examples/train.src — evolve a quadcopter waypoint-course controller, save the
+// artifact, and report the NEURO-vs-PID head-to-head.
+// Run: machin encode src/quad.src ml/vendor/tinybrain.src ml/vendor/evolve.src examples/train.src > /tmp/qt.mfl && machin run /tmp/qt.mfl
+
+func main() {
+	n := net_new([]int{7, 14, 2}, []string{"tanh", "tanh"}, 42)
+	fit := func(nn) {
+		return q_fitness(nn)
+	}
+	cfg := evolve_cfg_default()
+	cfg.pop = 128
+	cfg.generations = 500
+	cfg.workers = 8
+	cfg.target_fitness = 92.0
+	cfg.log_path = "ml/models/train.jsonl"
+	cfg.print_every = 25
+	mkdir("ml/models")
+	t0 := now_ms()
+	res, champ := evolve_run(n, fit, cfg)
+	ms := now_ms() - t0
+	net_save(champ, "ml/models/quad.json")
+	// head-to-head on 30 unseen seeds
+	nHit := 0
+	pHit := 0
+	nAlive := 0
+	pAlive := 0
+	i := 0
+	while i < 30 {
+		en := q_episode_net(champ, 7000 + i * 13)
+		ep := q_episode_pid(7000 + i * 13)
+		nHit = nHit + en.hit
+		pHit = pHit + ep.hit
+		if en.alive == 1 { nAlive = nAlive + 1 }
+		if ep.alive == 1 { pAlive = pAlive + 1 }
+		i = i + 1
+	}
+	println("{\"artifact\":\"ml/models/quad.json\",\"train_ms\":" + str(ms) + ",\"generations\":" + str(res.generations) + ",\"best_fitness\":" + tb_fmt(res.best_fitness) + ",\"heldout_30\":{\"neuro_waypoints\":" + str(nHit) + ",\"neuro_noCrash\":" + str(nAlive) + ",\"pid_waypoints\":" + str(pHit) + ",\"pid_noCrash\":" + str(pAlive) + "}}")
+}

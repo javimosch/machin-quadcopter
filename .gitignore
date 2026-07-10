@@ -1,0 +1,6 @@
+quad-game
+quad.mfl
+*.png
+vendor/raylib-*
+ml/models/train.jsonl
+ml/models/train.out

@@ -1,0 +1,130 @@
+// machin-quadcopter — game/quad_game.src
+// NEURO vs PID, head to head. Two 2D quadcopters fly the SAME rectangular gate
+// course: the left driven by the evolved tinybrain net (ml/models/quad.json),
+// the right by the textbook cascaded PID. Same physics (src/quad.src). A drone
+// that crashes (leaves the arena) respawns; a scoreboard counts gates cleared.
+// Build: ./build.sh   Run from repo root: ./quad-game
+
+extern "raylib" {
+	header "raylib.h"
+	link "raylib" link "GL" link "m" link "pthread" link "dl" link "rt" link "X11"
+	cstruct Color { r u8 g u8 b u8 a u8 }
+	cstruct Vector2 { x f32 y f32 }
+	cstruct Rectangle { x f32 y f32 width f32 height f32 }
+	fn InitWindow(i32, i32, string)
+	fn SetTargetFPS(i32)
+	fn WindowShouldClose() bool
+	fn BeginDrawing()
+	fn EndDrawing()
+	fn ClearBackground(Color)
+	fn CloseWindow()
+	fn DrawRectangle(i32, i32, i32, i32, Color)
+	fn DrawRectanglePro(Rectangle, Vector2, f32, Color)
+	fn DrawLineEx(Vector2, Vector2, f32, Color)
+	fn DrawCircleV(Vector2, f32, Color)
+	fn DrawCircleLinesV(Vector2, f32, Color)
+	fn DrawText(string, i32, i32, i32, Color)
+	fn TakeScreenshot(string)
+}
+
+func v2(x, y) (p) { p = Vector2{x, y} }
+
+// world (m) -> screen (px), panel centered at cxp, ground at groundY
+func sx(cxp, wx) (v) { v = cxp + wx * 42.0 }
+func sy(groundY, wy) (v) { v = groundY - wy * 42.0 }
+
+func draw_gates(cxp, groundY, curWp, col) {
+	i := 0
+	while i < 4 {
+		gx := sx(cxp, q_wpx(i))
+		gy := sy(groundY, q_wpy(i))
+		ring := Color{80, 86, 104, 255}
+		if i == curWp % 4 { ring = col }
+		DrawCircleLinesV(v2(gx, gy), 20.0, ring)
+		DrawCircleLinesV(v2(gx, gy), 19.0, ring)
+		i = i + 1
+	}
+}
+
+func draw_drone(s, cxp, groundY, col) {
+	cx := sx(cxp, s.x)
+	cy := sy(groundY, s.y)
+	// body: a thin bar tilted by th (screen y is down, so use -th)
+	deg := (0.0 - s.th) * 180.0 / pi()
+	DrawRectanglePro(Rectangle{cx, cy, 54.0, 8.0}, v2(27.0, 4.0), deg, col)
+	// rotor hubs at the two ends of the body-right axis; body-right = (cos th, sin th) in world
+	ux := qcos(s.th) * 27.0
+	uy := 0.0 - sin(s.th) * 27.0   // screen-space up-tilt
+	DrawCircleV(v2(cx - ux, cy - uy), 6.0, Color{235, 235, 240, 255})
+	DrawCircleV(v2(cx + ux, cy + uy), 6.0, Color{235, 235, 240, 255})
+	DrawCircleV(v2(cx, cy), 4.0, col)
+}
+
+func draw_side(s, cxp, groundY, col, label, gates, crashes) {
+	// arena floor + ceiling hints
+	DrawRectangle(int(sx(cxp, 0.0 - q_xlim())), int(sy(groundY, 0.3)), int(q_xlim() * 2.0 * 42.0), 3, Color{60, 64, 78, 255})
+	draw_gates(cxp, groundY, s.wp, col)
+	draw_drone(s, cxp, groundY, col)
+	DrawText(label, int(cxp) - 60, 26, 24, col)
+	DrawText("gates " + str(gates) + "   crashes " + str(crashes), int(cxp) - 96, 58, 18, Color{225, 225, 230, 255})
+}
+
+func main() {
+	src := read_file("ml/models/quad.json")
+	if len(src) == 0 {
+		println("ml/models/quad.json missing — run examples/train.src first")
+		exit(1)
+	}
+	net := net_load("ml/models/quad.json")
+
+	ns := q_spawn(1)
+	ps := q_spawn(1)
+	nGates := 0
+	pGates := 0
+	nCrash := 0
+	pCrash := 0
+	nSeed := 1
+	pSeed := 1
+
+	InitWindow(1120, 640, "machin-quadcopter - NEURO vs PID waypoint course")
+	SetTargetFPS(60)
+	groundY := 560.0
+	colN := Color{90, 220, 130, 255}
+	colP := Color{90, 160, 235, 255}
+	frame := 0
+	for WindowShouldClose() == false {
+		// NEURO
+		out := net_forward(net, q_inputs(ns))
+		before := ns.hit
+		ns = q_step(ns, (out[0] + 1.0) / 2.0, (out[1] + 1.0) / 2.0)
+		nGates = nGates + (ns.hit - before)
+		if ns.alive == 0 || ns.tick >= q_maxT() {
+			if ns.alive == 0 { nCrash = nCrash + 1 }
+			nSeed = nSeed + 1
+			ns = q_spawn(nSeed)
+		}
+		// PID
+		tl, rl := q_pid(ps)
+		pbefore := ps.hit
+		ps = q_step(ps, tl, rl)
+		pGates = pGates + (ps.hit - pbefore)
+		if ps.alive == 0 || ps.tick >= q_maxT() {
+			if ps.alive == 0 { pCrash = pCrash + 1 }
+			pSeed = pSeed + 1
+			ps = q_spawn(pSeed)
+		}
+
+		BeginDrawing()
+		ClearBackground(Color{16, 18, 26, 255})
+		DrawRectangle(560, 0, 1, 640, Color{40, 44, 56, 255})
+		draw_side(ns, 285.0, groundY, colN, "NEURO", nGates, nCrash)
+		draw_side(ps, 835.0, groundY, colP, "PID", pGates, pCrash)
+		DrawText("fly the gate course: tilt to translate, but tilting costs lift - same physics, same course", 190, 604, 16, Color{150, 155, 165, 255})
+		EndDrawing()
+		frame = frame + 1
+		if frame == 240 || frame == 900 {
+			TakeScreenshot("quad_shot_" + str(frame) + ".png")
+		}
+	}
+	CloseWindow()
+}
